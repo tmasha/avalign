@@ -325,12 +325,13 @@ class VideoAudioFixerApp:
         except Exception as error:  # noqa: BLE001
             self.message_queue.put(("error", f"Unexpected failure: {error}"))
         else:
-            self.message_queue.put(
-                (
-                    "success",
-                    f"Completed. Offset: {result.offset_seconds:+.2f}s, confidence: {result.confidence:.3f}, saved to {result.output_path}",
-                )
+            message = (
+                f"Completed. Offset: {result.offset_seconds:+.4f}s, "
+                f"confidence: {result.confidence:.3f}, saved to {result.output_path}"
             )
+            if result.drift_warning:
+                message += f"\n\nWarning: {result.drift_warning}"
+            self.message_queue.put(("success", message))
 
     def _drain_queue(self) -> None:
         try:
