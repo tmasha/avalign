@@ -9,7 +9,7 @@ from pathlib import Path
 import imageio_ffmpeg
 import numpy as np
 
-from video_audio_fixer import (
+from avalign.core import (
     AlignmentError,
     AlignmentResult,
     MatchNotFoundError,
@@ -67,7 +67,7 @@ class AlignmentIntegrationTests(unittest.TestCase):
 
     def test_aligns_audio_and_preserves_full_video_stream(self) -> None:
         ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-        with tempfile.TemporaryDirectory(prefix="video-audio-syncer-test-") as temp_dir:
+        with tempfile.TemporaryDirectory(prefix="avalign-test-") as temp_dir:
             root = Path(temp_dir)
             reference_audio = root / "reference.wav"
             replacement_audio = root / "replacement.wav"
@@ -93,7 +93,7 @@ class AlignmentIntegrationTests(unittest.TestCase):
 
     def test_trims_leading_audio_when_it_precedes_the_video_reference(self) -> None:
         ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-        with tempfile.TemporaryDirectory(prefix="video-audio-syncer-test-") as temp_dir:
+        with tempfile.TemporaryDirectory(prefix="avalign-test-") as temp_dir:
             root = Path(temp_dir)
             reference_audio = root / "reference.wav"
             replacement_audio = root / "replacement.wav"
@@ -294,7 +294,7 @@ class UnrelatedAudioTests(unittest.TestCase):
     def test_unrelated_audio_is_rejected(self) -> None:
         ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
         helper = AlignmentIntegrationTests()
-        with tempfile.TemporaryDirectory(prefix="video-audio-syncer-test-") as temp_dir:
+        with tempfile.TemporaryDirectory(prefix="avalign-test-") as temp_dir:
             root = Path(temp_dir)
             reference_audio = root / "reference.wav"
             other_audio = root / "other.wav"
