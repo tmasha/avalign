@@ -7,7 +7,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
-from video_audio_fixer import (
+from .core import (
     AAC_MP3_BITRATE_PRESETS,
     AUDIO_SAMPLE_RATE_PRESETS,
     AlignmentError,
@@ -24,12 +24,10 @@ from video_audio_fixer import (
 )
 
 
-class VideoAudioFixerApp:
+class AvalignApp:
     def __init__(self) -> None:
         self.root = tk.Tk()
-        self.root.title("Video Audio Fixer")
-        self.root.geometry("980x720")
-        self.root.minsize(900, 660)
+        self.root.title("avalign")
 
         self.message_queue: queue.Queue[tuple[str, str]] = queue.Queue()
         self.processing = False
@@ -40,7 +38,7 @@ class VideoAudioFixerApp:
         self.audio_codec = tk.StringVar(value="aac")
         self.audio_quality = tk.StringVar(value="256k")
         self.audio_quality_custom = tk.StringVar()
-        self.audio_sample_rate = tk.StringVar(value="48000")
+        self.audio_sample_rate = tk.StringVar(value="Original")
         self.audio_sample_rate_custom = tk.StringVar()
         self.video_resolution = tk.StringVar(value="Original")
         self.video_resolution_custom = tk.StringVar()
@@ -53,6 +51,13 @@ class VideoAudioFixerApp:
 
         self._configure_style()
         self._build_ui()
+        # Size the window to its content so no row is cut off, whatever fonts
+        # the system substitutes.
+        self.root.update_idletasks()
+        width = max(980, self.root.winfo_reqwidth())
+        height = self.root.winfo_reqheight()
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(900, height)
         self.root.after(100, self._drain_queue)
 
     def _configure_style(self) -> None:
@@ -68,6 +73,7 @@ class VideoAudioFixerApp:
         style.configure("Accent.TButton", background="#d4a017", foreground="#111111")
         style.map("Accent.TButton", background=[("active", "#e2b93b")])
         style.configure("TEntry", padding=(8, 8))
+        style.map("TEntry", fieldbackground=[("disabled", "#3a3a3a")], foreground=[("disabled", "#8a8a8a")])
         style.configure("TCombobox", padding=(6, 4))
         style.configure("TSpinbox", padding=(8, 6))
 
@@ -84,7 +90,7 @@ class VideoAudioFixerApp:
         header = ttk.Frame(outer, style="Root.TFrame")
         header.grid(row=0, column=0, sticky="ew", pady=(0, 18))
         header.columnconfigure(0, weight=1)
-        ttk.Label(header, text="Video Audio Fixer", style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(header, text="avalign", style="Title.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Label(
             header,
             text="Align a separate audio file to the selected video, then export with the encoding settings you choose.",
@@ -183,6 +189,13 @@ class VideoAudioFixerApp:
         control.grid(row=row, column=1, sticky="ew", padx=(12, 12), pady=(0, 8))
         custom_entry = ttk.Entry(parent, textvariable=custom_variable)
         custom_entry.grid(row=row, column=2, sticky="ew", pady=(0, 8))
+
+        # The custom value is only used when "Custom" is selected.
+        def sync_custom_state(*_: object) -> None:
+            custom_entry.configure(state="normal" if choice_variable.get() == "Custom" else "disabled")
+
+        choice_variable.trace_add("write", sync_custom_state)
+        sync_custom_state()
         parent.columnconfigure(2, weight=1)
         return control
 
@@ -227,7 +240,7 @@ class VideoAudioFixerApp:
         if self.audio_sample_rate_combo is not None:
             self.audio_sample_rate_combo.configure(values=sample_rate_values)
         if self.audio_sample_rate.get() not in sample_rate_values:
-            self.audio_sample_rate.set("48000")
+            self.audio_sample_rate.set("Original")
 
     def _choose_video(self) -> None:
         chosen = filedialog.askopenfilename(
@@ -355,7 +368,7 @@ class VideoAudioFixerApp:
 
 
 def main() -> None:
-    app = VideoAudioFixerApp()
+    app = AvalignApp()
     app.run()
 
 

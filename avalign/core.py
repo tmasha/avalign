@@ -1,15 +1,13 @@
 from __future__ import annotations
 
-import argparse
 import os
 import re
+import shutil
 import subprocess
-import sys
 import tempfile
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
 
 import imageio_ffmpeg
 import numpy as np
@@ -41,10 +39,10 @@ VIDEO_RESOLUTION_PRESETS: dict[str, str] = {
 VIDEO_BITRATE_PRESETS: tuple[str, ...] = ("Original", "2M", "5M", "8M", "12M")
 VIDEO_FPS_PRESETS: tuple[str, ...] = ("Original", "24", "30", "60")
 AAC_MP3_BITRATE_PRESETS: tuple[str, ...] = ("128k", "256k", "320k")
-AUDIO_SAMPLE_RATE_PRESETS: tuple[str, ...] = ("44100", "48000", "96000")
+AUDIO_SAMPLE_RATE_PRESETS: tuple[str, ...] = ("Original", "44100", "48000", "96000")
 PCM_BIT_DEPTH_PRESETS: tuple[str, ...] = ("16-bit", "24-bit", "32-bit")
 FLAC_BIT_DEPTH_PRESETS: tuple[str, ...] = ("16-bit", "24-bit")
-MP3_SAMPLE_RATE_PRESETS: tuple[str, ...] = ("44100", "48000")
+MP3_SAMPLE_RATE_PRESETS: tuple[str, ...] = ("Original", "44100", "48000")
 
 SUPPORTED_CONTAINER_CODECS: dict[str, tuple[str, ...]] = {
     ".mp4": ("aac", "mp3"),
@@ -448,10 +446,12 @@ def estimate_offset(
     def result(offset: float, refined: bool, drift: float | None) -> OffsetEstimate:
         return OffsetEstimate(offset_seconds=offset, confidence=confidence, refined=refined, drift_seconds=drift)
 
+    def spans_enough(times: np.ndarray) -> bool:
+        # Drift is only meaningful with several agreeing segments spread apart.
+        return len(times) >= 3 and np.ptp(times) >= 2 * REFINE_SEGMENT_SECONDS
+
     def drift_from(times: np.ndarray, slope: float) -> float | None:
-        if len(times) >= 3 and np.ptp(times) >= 2 * REFINE_SEGMENT_SECONDS:
-            return slope * overlap
-        return None
+        return slope * overlap if spans_enough(times) else None
 
     # Pass 1: straight fine measurement around the coarse estimate.
     first_pass = _measure_segments(video_samples, audio_samples, sample_rate, coarse, overlap_start, overlap_end)
@@ -499,7 +499,7 @@ def estimate_offset(
         return t - rate * (t - (w_intercept + w_slope * t))
 
     offset = original_offset(overlap_start)
-    drift = original_offset(overlap_end) - offset if drift_from(w_times, 1.0) is not None else None
+    drift = original_offset(overlap_end) - offset if spans_enough(w_times) else None
     return result(offset, True, drift)
 
 
@@ -592,14 +592,16 @@ def _build_audio_encoding_args(
 ) -> list[str]:
     arguments: list[str] = []
 
-    sample_rate = (
-        _parse_custom_integer(sample_rate_custom, "sample rate")
-        if sample_rate_choice == "Custom"
-        else _parse_custom_integer(sample_rate_choice, "sample rate")
-    )
-    if codec_choice.lower() == "mp3" and sample_rate > 48000:
-        raise AlignmentError("MP3 sample rate cannot exceed 48000 Hz.")
-    arguments.extend(["-ar", str(sample_rate)])
+    # "Original" keeps the replacement audio's own sample rate (no resampling).
+    if sample_rate_choice != "Original":
+        sample_rate = (
+            _parse_custom_integer(sample_rate_custom, "sample rate")
+            if sample_rate_choice == "Custom"
+            else _parse_custom_integer(sample_rate_choice, "sample rate")
+        )
+        if codec_choice.lower() == "mp3" and sample_rate > 48000:
+            raise AlignmentError("MP3 sample rate cannot exceed 48000 Hz.")
+        arguments.extend(["-ar", str(sample_rate)])
 
     codec_name = codec_choice.lower()
     if codec_name in {"aac", "mp3"}:
@@ -769,6 +771,91 @@ def _create_aligned_audio(audio_path: Path, aligned_audio_path: Path, offset_sec
     )
 
 
+def validate_export_settings(
+    output_path: str | Path,
+    *,
+    audio_codec: str = "aac",
+    audio_quality: str = "256k",
+    audio_quality_custom: str = "",
+    audio_sample_rate: str = "Original",
+    audio_sample_rate_custom: str = "",
+    video_resolution: str = "Original",
+    video_resolution_custom: str = "",
+    video_bitrate: str = "Original",
+    video_bitrate_custom: str = "",
+    video_fps: str = "Original",
+    video_fps_custom: str = "",
+) -> None:
+    """Raise AlignmentError for export settings that cannot work, before any slow work starts."""
+    validate_output_audio_codec(output_path, audio_codec)
+    _build_audio_encoding_args(audio_codec, audio_quality, audio_quality_custom, audio_sample_rate, audio_sample_rate_custom)
+    _build_video_encoding_args(
+        video_resolution, video_resolution_custom, video_bitrate, video_bitrate_custom, video_fps, video_fps_custom
+    )
+
+
+def analyze(
+    video_path: str | Path,
+    audio_path: str | Path,
+    *,
+    sample_rate: int = 8000,
+    envelope_hz: int = 40,
+    confidence_threshold: float = 0.28,
+) -> OffsetEstimate:
+    """Work out how to shift `audio_path` so it lines up with the video's audio.
+
+    Raises MatchNotFoundError if the replacement does not match the video's
+    soundtrack closely enough to align with confidence.
+    """
+    video_path = Path(video_path)
+    audio_path = Path(audio_path)
+    if not video_path.is_file():
+        raise AlignmentError(f"Video file not found: {video_path}")
+    if not audio_path.is_file():
+        raise AlignmentError(f"Audio file not found: {audio_path}")
+    if sample_rate <= 0 or envelope_hz <= 0 or sample_rate % envelope_hz != 0:
+        raise AlignmentError(
+            "Alignment sample rate and envelope rate must be positive, with the sample rate divisible by the envelope rate."
+        )
+    if not 0 <= confidence_threshold <= 1:
+        raise AlignmentError("Confidence threshold must be between 0 and 1.")
+
+    with tempfile.TemporaryDirectory(prefix="avalign-") as temp_dir:
+        temp_dir_path = Path(temp_dir)
+        video_wav = temp_dir_path / "video.wav"
+        audio_wav = temp_dir_path / "audio.wav"
+
+        try:
+            extract_audio_to_wav(video_path, video_wav, sample_rate)
+        except AlignmentError as error:
+            if "does not contain any stream" in str(error) or "matches no streams" in str(error):
+                raise AlignmentError(
+                    "The video has no audio track, so there is nothing to align the replacement against."
+                ) from error
+            raise
+        extract_audio_to_wav(audio_path, audio_wav, sample_rate)
+
+        video_rate, video_samples = read_wav_mono(video_wav)
+        audio_rate, audio_samples = read_wav_mono(audio_wav)
+
+    if video_rate != audio_rate:
+        raise AlignmentError("The extracted audio tracks do not share a sample rate.")
+    if len(video_samples) == 0 or len(audio_samples) == 0:
+        raise AlignmentError("One of the selected files does not contain usable audio.")
+
+    estimate = estimate_offset(video_samples, audio_samples, video_rate, envelope_hz)
+
+    # The envelope correlation alone can score unrelated short clips above
+    # the threshold by chance. Unrelated audio never produces a consistent
+    # waveform match, so without one a much stronger envelope match is needed.
+    unrefined_threshold = max(confidence_threshold, UNREFINED_CONFIDENCE_THRESHOLD)
+    if estimate.confidence < confidence_threshold or (
+        not estimate.refined and estimate.confidence < unrefined_threshold
+    ):
+        raise MatchNotFoundError("This audio does not appear to match the selected video's soundtrack.")
+    return estimate
+
+
 def align_audio_to_video(
     video_path: str | Path,
     audio_path: str | Path,
@@ -777,7 +864,7 @@ def align_audio_to_video(
     audio_codec: str = "aac",
     audio_quality: str = "256k",
     audio_quality_custom: str = "",
-    audio_sample_rate: str = "48000",
+    audio_sample_rate: str = "Original",
     audio_sample_rate_custom: str = "",
     video_resolution: str = "Original",
     video_resolution_custom: str = "",
@@ -788,50 +875,50 @@ def align_audio_to_video(
     sample_rate: int = 8000,
     envelope_hz: int = 40,
     confidence_threshold: float = 0.28,
+    estimate: OffsetEstimate | None = None,
+    save_aligned_audio: str | Path | None = None,
 ) -> AlignmentResult:
+    """Replace the video's audio with `audio_path`, shifted to line up.
+
+    Pass `estimate` (from analyze()) to skip the analysis. Pass
+    `save_aligned_audio` to keep a copy of the shifted audio as a WAV file.
+    """
     video_path = Path(video_path)
     audio_path = Path(audio_path)
     output_path = Path(output_path)
     _validate_paths(video_path, audio_path, output_path)
-    validate_output_audio_codec(output_path, audio_codec)
-    if sample_rate <= 0 or envelope_hz <= 0 or sample_rate % envelope_hz != 0:
-        raise AlignmentError(
-            "Alignment sample rate and envelope rate must be positive, with the sample rate divisible by the envelope rate."
-        )
-    if not 0 <= confidence_threshold <= 1:
-        raise AlignmentError("Confidence threshold must be between 0 and 1.")
+    validate_export_settings(
+        output_path,
+        audio_codec=audio_codec,
+        audio_quality=audio_quality,
+        audio_quality_custom=audio_quality_custom,
+        audio_sample_rate=audio_sample_rate,
+        audio_sample_rate_custom=audio_sample_rate_custom,
+        video_resolution=video_resolution,
+        video_resolution_custom=video_resolution_custom,
+        video_bitrate=video_bitrate,
+        video_bitrate_custom=video_bitrate_custom,
+        video_fps=video_fps,
+        video_fps_custom=video_fps_custom,
+    )
     video_duration = _probe_video_duration(video_path)
+    if estimate is None:
+        estimate = analyze(
+            video_path,
+            audio_path,
+            sample_rate=sample_rate,
+            envelope_hz=envelope_hz,
+            confidence_threshold=confidence_threshold,
+        )
+    offset_seconds = estimate.offset_seconds
+    confidence = estimate.confidence
 
-    with tempfile.TemporaryDirectory(prefix="video-audio-fixer-") as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="avalign-") as temp_dir:
         temp_dir_path = Path(temp_dir)
-        video_wav = temp_dir_path / "video.wav"
-        audio_wav = temp_dir_path / "audio.wav"
-
-        extract_audio_to_wav(video_path, video_wav, sample_rate)
-        extract_audio_to_wav(audio_path, audio_wav, sample_rate)
-
-        video_rate, video_samples = read_wav_mono(video_wav)
-        audio_rate, audio_samples = read_wav_mono(audio_wav)
-        if video_rate != audio_rate:
-            raise AlignmentError("The extracted audio tracks do not share a sample rate.")
-        if len(video_samples) == 0 or len(audio_samples) == 0:
-            raise AlignmentError("One of the selected files does not contain usable audio.")
-
-        estimate = estimate_offset(video_samples, audio_samples, video_rate, envelope_hz)
-        offset_seconds = estimate.offset_seconds
-        confidence = estimate.confidence
-
-        # The envelope correlation alone can score unrelated short clips above
-        # the threshold by chance. Unrelated audio never produces a consistent
-        # waveform match, so without one a much stronger envelope match is needed.
-        unrefined_threshold = max(confidence_threshold, UNREFINED_CONFIDENCE_THRESHOLD)
-        if confidence < confidence_threshold or (not estimate.refined and confidence < unrefined_threshold):
-            raise MatchNotFoundError(
-                "This audio does not appear to match the selected video's soundtrack."
-            )
-
         aligned_audio_path = temp_dir_path / "aligned.wav"
         _create_aligned_audio(audio_path, aligned_audio_path, offset_seconds)
+        if save_aligned_audio is not None:
+            shutil.copyfile(aligned_audio_path, save_aligned_audio)
 
         with tempfile.NamedTemporaryFile(
             prefix=f".{output_path.stem}.",
@@ -860,6 +947,9 @@ def align_audio_to_video(
                 audio_sample_rate_custom,
             )
             _run_ffmpeg(mux_arguments)
+            # NamedTemporaryFile creates files readable only by their owner;
+            # give the export normal permissions before moving it into place.
+            _apply_default_permissions(temporary_output_path)
             temporary_output_path.replace(output_path)
         finally:
             temporary_output_path.unlink(missing_ok=True)
@@ -873,44 +963,15 @@ def align_audio_to_video(
     )
 
 
+def _apply_default_permissions(path: Path) -> None:
+    if os.name != "posix":
+        return
+    umask = os.umask(0)
+    os.umask(umask)
+    os.chmod(path, 0o666 & ~umask)
+
+
 def default_output_path(video_path: str | Path) -> Path:
     video_path = Path(video_path)
     return video_path.with_name(f"{video_path.stem}_aligned{video_path.suffix}")
 
-
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="video-audio-syncer",
-        description=(
-            "Replace a video's soundtrack with a matching audio recording, "
-            "automatically aligned against the video's existing audio."
-        ),
-    )
-    parser.add_argument("video", type=Path, help="video containing the reference soundtrack")
-    parser.add_argument("audio", type=Path, help="replacement audio recording")
-    parser.add_argument(
-        "-o",
-        "--output",
-        type=Path,
-        help="output video path (default: <video>_aligned<extension>)",
-    )
-    args = parser.parse_args(argv)
-    output_path = args.output or default_output_path(args.video)
-
-    try:
-        result = align_audio_to_video(args.video, args.audio, output_path)
-    except (AlignmentError, OSError) as error:
-        print(f"Error: {error}", file=sys.stderr)
-        return 1
-
-    print(
-        f"Created {result.output_path} "
-        f"(audio offset {result.offset_seconds:+.4f}s, confidence {result.confidence:.3f})"
-    )
-    if result.drift_warning:
-        print(f"Warning: {result.drift_warning}", file=sys.stderr)
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
