@@ -9,8 +9,14 @@ from pathlib import Path
 import imageio_ffmpeg
 import numpy as np
 
-from video_audio_fixer import (
+from avalign.core import (
     AlignmentError,
+    AlignmentResult,
+    MatchNotFoundError,
+    estimate_offset,
+    fit_offset_line,
+    gcc_phat,
+    resample_by_factor,
     _build_audio_encoding_args,
     _build_audio_offset_filter,
     _build_video_encoding_args,
@@ -21,7 +27,7 @@ from video_audio_fixer import (
 
 class AudioOffsetFilterTests(unittest.TestCase):
     def test_positive_offset_adds_leading_silence(self) -> None:
-        self.assertEqual(_build_audio_offset_filter(1.25), "adelay=1250:all=1")
+        self.assertEqual(_build_audio_offset_filter(1.25), "adelay=delays=1250.000:all=1")
 
     def test_negative_offset_trims_audio_and_resets_timestamps(self) -> None:
         self.assertEqual(
@@ -61,7 +67,7 @@ class AlignmentIntegrationTests(unittest.TestCase):
 
     def test_aligns_audio_and_preserves_full_video_stream(self) -> None:
         ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-        with tempfile.TemporaryDirectory(prefix="video-audio-syncer-test-") as temp_dir:
+        with tempfile.TemporaryDirectory(prefix="avalign-test-") as temp_dir:
             root = Path(temp_dir)
             reference_audio = root / "reference.wav"
             replacement_audio = root / "replacement.wav"
@@ -77,7 +83,7 @@ class AlignmentIntegrationTests(unittest.TestCase):
 
             result = align_audio_to_video(video, replacement_audio, output)
 
-            self.assertAlmostEqual(result.offset_seconds, self.expected_offset, delta=0.075)
+            self.assertAlmostEqual(result.offset_seconds, self.expected_offset, delta=0.002)
             self.assertTrue(output.is_file())
             self.assertEqual(
                 self._video_frame_hashes(ffmpeg, video),
@@ -87,7 +93,7 @@ class AlignmentIntegrationTests(unittest.TestCase):
 
     def test_trims_leading_audio_when_it_precedes_the_video_reference(self) -> None:
         ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-        with tempfile.TemporaryDirectory(prefix="video-audio-syncer-test-") as temp_dir:
+        with tempfile.TemporaryDirectory(prefix="avalign-test-") as temp_dir:
             root = Path(temp_dir)
             reference_audio = root / "reference.wav"
             replacement_audio = root / "replacement.wav"
@@ -103,7 +109,7 @@ class AlignmentIntegrationTests(unittest.TestCase):
 
             result = align_audio_to_video(video, replacement_audio, output)
 
-            self.assertAlmostEqual(result.offset_seconds, -self.expected_offset, delta=0.075)
+            self.assertAlmostEqual(result.offset_seconds, -self.expected_offset, delta=0.002)
             self.assertEqual(
                 self._video_frame_hashes(ffmpeg, video),
                 self._video_frame_hashes(ffmpeg, output),
@@ -185,6 +191,121 @@ class AlignmentIntegrationTests(unittest.TestCase):
             for line in completed.stdout.splitlines()
             if line and not line.startswith("#")
         ]
+
+
+def _speech_like(seconds: float, sample_rate: int, seed: int) -> np.ndarray:
+    """Bursts of noise and tones separated by gaps, roughly like speech."""
+    generator = np.random.default_rng(seed)
+    samples = np.zeros(int(seconds * sample_rate))
+    position = 0
+    while position < len(samples):
+        length = int(generator.uniform(0.05, 0.4) * sample_rate)
+        gap = int(generator.uniform(0.02, 0.3) * sample_rate)
+        burst = generator.standard_normal(length)
+        burst += 3 * np.sin(2 * np.pi * generator.uniform(120, 2000) * np.arange(length) / sample_rate)
+        burst *= np.hanning(length)
+        end = min(len(samples), position + length)
+        samples[position:end] += burst[: end - position] * generator.uniform(0.2, 1.0)
+        position += length + gap
+    return samples / np.abs(samples).max()
+
+
+def _room(samples: np.ndarray, sample_rate: int, seed: int, direct: float = 0.6) -> np.ndarray:
+    """Distant mic in a live room: more reverberant than direct sound, as from a camera mic."""
+    generator = np.random.default_rng(seed)
+    length = int(0.6 * sample_rate)
+    impulse = generator.standard_normal(length) * np.exp(-6.9 * np.arange(length) / length)
+    impulse /= np.sqrt(np.sum(impulse**2))
+    impulse[0] += direct
+    return np.convolve(samples, impulse)[: len(samples)]
+
+
+class OffsetEstimationTests(unittest.TestCase):
+    rate = 8000
+
+    def setUp(self) -> None:
+        self.master = _speech_like(140, self.rate, seed=11)
+        self.video = self.master[self.rate * 10 : self.rate * 130]
+
+    def _replacement(self, lead_in: float) -> np.ndarray:
+        start = int(round((10 - lead_in) * self.rate))
+        return self.master[start:]
+
+    def test_gcc_phat_finds_sub_sample_lag(self) -> None:
+        signal = _speech_like(4, self.rate, seed=3)
+        shifted = resample_by_factor(np.concatenate((np.zeros(40), signal)), 1.0)
+        lag, ratio = gcc_phat(signal, shifted, max_lag=200)
+        self.assertAlmostEqual(lag, 40, delta=0.1)
+        self.assertGreater(ratio, 3)
+
+    def test_line_fit_ignores_outliers(self) -> None:
+        times = np.arange(10, dtype=float)
+        offsets = 0.5 + 0.001 * times
+        offsets[[2, 7]] = [3.0, -1.0]
+        intercept, slope, inliers = fit_offset_line(times, offsets)
+        self.assertAlmostEqual(intercept, 0.5, places=6)
+        self.assertAlmostEqual(slope, 0.001, places=6)
+        self.assertEqual(int(inliers.sum()), 8)
+
+    def test_offset_is_not_quantised_to_envelope_frames(self) -> None:
+        for lead_in in (1.7631, 0.0124, 0.0):
+            with self.subTest(lead_in=lead_in):
+                estimate = estimate_offset(self.video, self._replacement(lead_in) * 0.4, self.rate)
+                self.assertTrue(estimate.refined)
+                self.assertAlmostEqual(estimate.offset_seconds, -lead_in, delta=0.0005)
+
+    def test_replacement_starting_after_the_video(self) -> None:
+        late = self.master[self.rate * 12 :]
+        estimate = estimate_offset(self.video, late, self.rate)
+        self.assertAlmostEqual(estimate.offset_seconds, 2.0, delta=0.0005)
+
+    def test_reverberant_noisy_recording(self) -> None:
+        generator = np.random.default_rng(5)
+        replacement = _room(self._replacement(2.5), self.rate, seed=4)
+        replacement += 0.05 * np.abs(replacement).max() * generator.standard_normal(len(replacement))
+        estimate = estimate_offset(self.video, replacement, self.rate)
+        self.assertAlmostEqual(estimate.offset_seconds, -2.5, delta=0.001)
+
+    def test_clock_drift_is_measured_and_start_stays_exact(self) -> None:
+        # Replacement recorder's clock runs 300 ppm fast relative to the camera.
+        for label, replacement in (
+            ("clean", self._replacement(2.5)),
+            ("reverberant", _room(self._replacement(2.5), self.rate, seed=4)),
+        ):
+            with self.subTest(label):
+                drifting = resample_by_factor(replacement, 1 - 300e-6)
+                estimate = estimate_offset(self.video, drifting, self.rate)
+                self.assertTrue(estimate.refined)
+                self.assertAlmostEqual(estimate.offset_seconds, -2.5, delta=0.001)
+                self.assertIsNotNone(estimate.drift_seconds)
+                # 300 ppm over 120 s of video is 36 ms.
+                self.assertAlmostEqual(estimate.drift_seconds, -0.036, delta=0.004)
+
+    def test_drift_warning_threshold(self) -> None:
+        def result(drift: float | None) -> AlignmentResult:
+            return AlignmentResult(output_path=Path("x.mp4"), offset_seconds=0, confidence=1, drift_seconds=drift)
+
+        self.assertIsNone(result(None).drift_warning)
+        self.assertIsNone(result(0.02).drift_warning)
+        self.assertIn("+60 ms", result(0.06).drift_warning)
+
+
+class UnrelatedAudioTests(unittest.TestCase):
+    def test_unrelated_audio_is_rejected(self) -> None:
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        helper = AlignmentIntegrationTests()
+        with tempfile.TemporaryDirectory(prefix="avalign-test-") as temp_dir:
+            root = Path(temp_dir)
+            reference_audio = root / "reference.wav"
+            other_audio = root / "other.wav"
+            video = root / "reference.mp4"
+            output = root / "aligned.mp4"
+            helper._write_wav(reference_audio, _speech_like(4, helper.sample_rate, seed=1) * 0.5)
+            helper._write_wav(other_audio, _speech_like(4, helper.sample_rate, seed=2) * 0.5)
+            helper._make_video(ffmpeg, reference_audio, video)
+            with self.assertRaises(MatchNotFoundError):
+                align_audio_to_video(video, other_audio, output)
+            self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":
