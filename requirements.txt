@@ -1,1 +1,2 @@
--e .
+imageio-ffmpeg>=0.5
+numpy>=2.0
