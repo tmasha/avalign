@@ -1,5 +1,7 @@
 # avalign
 
+**avalign** = **a**udio **v**ideo **align**.
+
 Replace a video's audio with a better recording of the same sound, such as a lav mic, a field recorder, or a mixed track, lined up automatically.
 avalign compares the recording with the video's own audio and trims or pads silence at the start of the recording, so the two line up to within a millisecond.
 Then it swaps the recording in. Volume, EQ, and mastering are never touched, and the video stream is copied as-is.

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""avalign - replace a video's audio with a separate recording, synced automatically.
+"""avalign (audio video align) - replace a video's audio with a separate recording,
+synced automatically.
 
 Give it a video and a better recording of the same sound (lav mic, field
 recorder, mixed track). avalign compares the recording with the video's own
@@ -1038,7 +1039,7 @@ def run_cli(argv: Sequence[str]) -> int:
         prog="avalign.py",
         epilog="Run with no arguments to open the window instead.",
         description=(
-            "Replace a video's soundtrack with a separate recording of the same "
+            "avalign (audio video align): replace a video's soundtrack with a separate recording of the same "
             "audio, automatically lined up against the video's existing audio. "
             "Only silence at the start of the recording is added or trimmed."
         ),
